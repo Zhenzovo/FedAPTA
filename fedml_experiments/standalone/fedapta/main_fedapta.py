@@ -9,27 +9,17 @@ import torch
 import torchvision
 import torch.nn as nn
 from torchvision import transforms
-from torchstat import stat
-import wandb
 
-import swanlab
 logging.getLogger("urllib3").setLevel(logging.INFO)
 
-
-# sys.path.insert(0, os.path.abspath(os.path.join(os.getcwd(), "../../../")))
-# sys.path.append("//mnt//mydisk//zz//project//FedPRDC")
-sys.path.append("//data_2_mnt//zz//FedPRDC")
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../")))
 
 from fedml_api.data_preprocessing.cifar10.data_loader import load_partition_data_cifar10
-from fedml_api.data_preprocessing.cifar100.data_loader import load_partition_data_cifar100
 from fedml_api.data_preprocessing.SVHN.data_loader import load_partition_data_SVHN
-# from fedml_api.model.cv.cnn import CNN_OriginalFedAvg
 from fedml_api.data_preprocessing.MNIST.data_loader import load_partition_data_mnist, load_partition_data_mnist_custom,\
     load_partition_data_mnist_fast
 from fedml_api.data_preprocessing.FashionMNIST.data_loader import load_partition_data_FashionMNIST_custom
 from fedml_api.data_preprocessing.EMNIST.data_loader import load_partition_data_emnist_custom
-# from fedml_api.data_preprocessing.tiny_imagenet.data_loader import load_partition_data_tinyimagenet
-# from fedml_api.model.cv.resnet_gn import resnet18
 from fedml_api.standalone.fedavg.my_model_trainer_classification import MyModelTrainer as MyModelTrainerCLS
 
 
@@ -42,7 +32,7 @@ def add_args(parser):
     parser.add_argument("-pf", "--prefix", type=str, default='tmp', metavar='PFX',
                         help='dataset prefix for logging & checkpoint saving')
 
-    parser.add_argument('-net', '--model', type=str, default='resnet56', metavar='N',
+    parser.add_argument('-net', '--model', type=str, default='pre_r18', metavar='N',
                         help='neural network used in training')
 
     parser.add_argument('-ds', '--dataset', type=str, default='cifar10', metavar='N',
@@ -51,7 +41,7 @@ def add_args(parser):
     parser.add_argument('--data_dir', type=str, default='./../data/cifar10',
                         help='data directory')
 
-    parser.add_argument('--partition_method', type=str, default='homo', metavar='N',
+    parser.add_argument('--partition_method', type=str, default='hetero', metavar='N',
                         help='how to partition the dataset on local workers (\'hetero\' or \'homo\')')
 
     parser.add_argument('--partition_alpha', type=float, default=0.5, metavar='PA',
@@ -60,11 +50,11 @@ def add_args(parser):
     parser.add_argument('--batch_size', type=int, default=512, metavar='N',
                         help='input batch size for training (default: 512)')
 
-    parser.add_argument('--client_optimizer', type=str, default='adam',
+    parser.add_argument('--client_optimizer', type=str, default='sgd',
                         help='SGD with momentum; adam')
 
-    parser.add_argument('--lr', type=float, default=0.001, metavar='LR',
-                        help='learning rate (default: 0.001)')
+    parser.add_argument('--lr', type=float, default=0.1, metavar='LR',
+                        help='learning rate (default: 0.1)')
 
     parser.add_argument('--lr_schedule', type=int, default=0,
                         help='Adjusting learning rate or not (default: 0)')
@@ -104,23 +94,13 @@ def add_args(parser):
     parser.add_argument('--pr', type=int, default=1)
     parser.add_argument('--dc', type=int, default=1)
     parser.add_argument('--suffix', type=str, default=0)
-    parser.add_argument('--prm', type=str, default='apta')
-    # parser.add_argument('--pr_type', type=str, default=0,
-    #                     help='Type of FL.')
-    parser.add_argument('--p', type=float, default=0.3)
-    parser.add_argument('--q', type=float, default=0.7)
-    parser.add_argument('--test', type=bool, default=False)
-    parser.add_argument('--oldpr', type=bool, default=False)
     parser.add_argument('--sm', type=bool, default=False)
-
-    parser.add_argument('--pr_type', type=str, default=0,
-                        help='Type of FL.')
 
     parser.add_argument('--pr_round', type=int, default=0,
                         help='dataparallel (default: 0)')
 
-    parser.add_argument('--pr_strategy', type=str, default='0',
-                        help='strategy for pruning model (default: \'0\', i.e. no pruning.)')
+    parser.add_argument('--pr_strategy', type=str, default='loop',
+                        help='strategy for pruning model (default: \'loop\')')
 
     parser.add_argument('--order_pr', type=int, default='1',
                         help='Ordered aggregate models (default: 0)')
@@ -131,7 +111,7 @@ def add_args(parser):
     parser.add_argument('-lt', '--local_test', type=int, default=0,
                         help='Test on local model or global model. (1: local model; 0: global model)')
 
-    parser.add_argument('-fl', '--freeze_layer', type=int, default=0,
+    parser.add_argument('-fl', '--freeze_layer', type=int, default=1,
                         help='Freeze some layers for sharing parameters.')
 
     parser.add_argument('--pareto', type=int, default=0,
@@ -143,9 +123,6 @@ def add_args(parser):
     parser.add_argument('-fm', '--feature_map', type=bool, default=False,
                         help='make feature maps')
 
-    parser.add_argument('-mu', '--mu', type=float, default=0.2,
-                        help='Parameter \'mu\' for fedprox.')
-
     parser.add_argument('-seed', '--seed', type=int, default=1111,
                         help='Random seed.')
 
@@ -154,6 +131,12 @@ def add_args(parser):
 
     parser.add_argument('--store_ckpt', '-ckpt', default=0, type=int,
                         help='Store the checkpoint or not (default: 0)')
+
+    parser.add_argument('--use_wandb', action='store_true', default=False,
+                        help='Enable Weights & Biases logging (default: False)')
+
+    parser.add_argument('--use_swanlab', action='store_true', default=False,
+                        help='Enable SwanLab logging (default: False)')
 
     return parser
 
@@ -209,25 +192,9 @@ def load_data(args, dataset_name):
         class_num = load_partition_data_emnist_custom(args.dataset, args.data_dir, args.partition_method,
                                             args.partition_alpha, args.client_num_in_total,
                                             args.client_num_in_total, args.batch_size)
-    elif dataset_name in ["tiny_imagenet", "TinyImageNet", "tiny"]:
-        logging.info("load_data. dataset_name = %s" % dataset_name)
-        args.data_dir = "./../data/tiny_imagenet"
-        train_data_num, test_data_num, train_data_global, test_data_global, \
-        train_data_local_num_dict, train_data_local_dict, test_data_local_dict, \
-        class_num = load_partition_data_tinyimagenet(args.dataset, args.data_dir, args.partition_method,
-                                                  args.partition_alpha, args.client_num_in_total,
-                                                  args.client_num_in_total, args.batch_size)
-
-        """
-        For shallow NN or linear models, 
-        we uniformly sample a fraction of clients each round (as the original FedAvg paper)
-        """
-
     else:
         if dataset_name in ["cifar10", "cf10"]:
             data_loader = load_partition_data_cifar10
-        elif dataset_name in ["cifar100", "cf100"]:
-            data_loader = load_partition_data_cifar100
         elif dataset_name in ["svhn", "SVHN", "sn"]:
             logging.info("load_data. dataset_name = %s" % dataset_name)
             args.data_dir = "./../data/SVHN"
@@ -315,13 +282,6 @@ def create_model(args, model_name, output_dim):
     elif model_name in ["r18", "resnet18"]:
         model = torchvision.models.resnet18(num_classes=output_dim)
 
-    elif model_name in ["pre_SqueezeNet", "pre_squeezenet", "pre_sqnet"]:
-        model = torchvision.models.squeezenet1_1(pretrained=True)
-        model.classifier[1] = nn.Conv2d(512, output_dim, kernel_size=1)
-    elif model_name in ["SqueezeNet", "squeezenet", "sqnet"]:
-        model = torchvision.models.squeezenet1_1(num_classes=output_dim)
-        # model.classifier[0] = nn.Sequential()
-
     elif model_name in ["pre_ShuffleNet", "pre_shufflenet", "pre_sfnet"]:
         if args.resume:
             model = load_resume(args)
@@ -331,11 +291,9 @@ def create_model(args, model_name, output_dim):
             model = torchvision.models.shufflenet_v2_x1_0(pretrained=True)
             model.fc = nn.Linear(1024, output_dim)
 
-            # Change BN to GN todo
-            # 替换初始卷积的BN
+            # Replace BN layers with GroupNorm
             model.conv1[1] = nn.GroupNorm(num_groups=2, num_channels=24)
 
-            # Stage2替换
             model.stage2[0].branch1[1] = nn.GroupNorm(2, 24)
             model.stage2[0].branch1[3] = nn.GroupNorm(2, 58)
             model.stage2[0].branch2[1] = nn.GroupNorm(2, 58)
@@ -346,7 +304,6 @@ def create_model(args, model_name, output_dim):
                 model.stage2[i].branch2[4] = nn.GroupNorm(2, 58)
                 model.stage2[i].branch2[6] = nn.GroupNorm(2, 58)
 
-            # Stage3替换
             model.stage3[0].branch1[1] = nn.GroupNorm(2, 116)
             model.stage3[0].branch1[3] = nn.GroupNorm(2, 116)
             model.stage3[0].branch2[1] = nn.GroupNorm(2, 116)
@@ -357,7 +314,6 @@ def create_model(args, model_name, output_dim):
                 model.stage3[i].branch2[4] = nn.GroupNorm(2, 116)
                 model.stage3[i].branch2[6] = nn.GroupNorm(2, 116)
 
-            # Stage4替换
             model.stage4[0].branch1[1] = nn.GroupNorm(2, 232)
             model.stage4[0].branch1[3] = nn.GroupNorm(2, 232)
             model.stage4[0].branch2[1] = nn.GroupNorm(2, 232)
@@ -368,34 +324,13 @@ def create_model(args, model_name, output_dim):
                 model.stage4[i].branch2[4] = nn.GroupNorm(2, 232)
                 model.stage4[i].branch2[6] = nn.GroupNorm(2, 232)
 
-            # 替换conv5的BN
             model.conv5[1] = nn.GroupNorm(2, 1024)
 
-            # 最终验证
-            assert not any(isinstance(m, nn.BatchNorm2d) for m in model.modules()), "存在未替换的BN层"
+            assert not any(isinstance(m, nn.BatchNorm2d) for m in model.modules()), "Unreplaced BatchNorm2d layers remain."
 
 
     elif model_name in ["ShuffleNet", "shufflenet", "sfnet"]:
         model = torchvision.models.shufflenet_v2_x1_0(num_classes=output_dim)
-
-    elif model_name in ["pre_mobilenet", "pre_mbnet"]:
-        model = torchvision.models.mobilenet_v2(pretrained=True)
-        model.classifier[1] = nn.Linear(1280, output_dim, bias=True)
-
-        # Change BN to GN todo
-        def replace_bn_with_gn(module, num_groups=2):
-            for name, child in module.named_children():
-                if isinstance(child, nn.BatchNorm2d):
-                    gn = nn.GroupNorm(num_groups=num_groups, num_channels=child.num_features)
-                    setattr(module, name, gn)
-                else:
-                    replace_bn_with_gn(child, num_groups=num_groups)
-
-        replace_bn_with_gn(model, num_groups=2)
-
-        # 最终验证
-        assert not any(isinstance(m, nn.BatchNorm2d) for m in model.modules()), \
-            f"未替换的BN层位于：{[n for n, m in model.named_modules() if isinstance(m, nn.BatchNorm2d)]}"
 
     return model
 
@@ -446,13 +381,10 @@ if __name__ == "__main__":
     logger = logging.getLogger()
     logger.setLevel(logging.DEBUG)
 
-    parser = add_args(argparse.ArgumentParser(description='FedAvg-standalone'))
+    parser = add_args(argparse.ArgumentParser(description='FedAPTA-standalone'))
     args = parser.parse_args()
 
-    if args.pr == 0:
-        from fedml_api.standalone.fedavg.fedprdc_pr0 import FedAPTA
-    else:
-        from fedml_api.standalone.fedavg.fedprdc import FedAPTA
+    from fedml_api.standalone.fedavg.fedapta import FedAPTA
 
     if args.client_num_per_round == -1:
         args.client_num_per_round = args.client_num_in_total
@@ -464,29 +396,29 @@ if __name__ == "__main__":
 
     if args.dataparallel == 1:
         device = torch.device("cuda:{}".format(torch.cuda.device_count()) if torch.cuda.is_available() else "cpu")
-        # logger.info(torch.cuda.device_count())
         logger.info(device)
     else:
         os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
         device = torch.device("cuda:" + str(args.gpu) if torch.cuda.is_available() else "cpu")
         logger.info(device)
-    # device = torch.device("cuda:" + str(args.gpu) if torch.cuda.is_available() else "cpu")
 
-    swanlab.init(
-        # mode="local",
-        project="FedPRDC",
-        experiment_name='pr' + str(args.pr) + 'dc' + str(args.dc) + "_" + str(args.model)+ "_" +
-                        str(args.partition_method) + "_" + str(args.dataset) + "_" + str(args.suffix),
-        config=args,
+    if args.use_swanlab:
+        import swanlab
+        swanlab.init(
+            project="FedAPTA",
+            experiment_name='pr' + str(args.pr) + 'dc' + str(args.dc) + "_" + str(args.model) + "_" +
+                            str(args.partition_method) + "_" + str(args.dataset) + "_" + str(args.suffix),
+            config=args,
         )
-    swanlab.sync_wandb(wandb_run=False)
+        swanlab.sync_wandb(wandb_run=False)
 
-    wandb.init(
-        project="fedml",
-        # name="FedAVG-r" + str(args.comm_round) + "-e" + str(args.epochs) + "-lr" + str(args.lr),
-        name=str(args.prefix) + "-r" + str(args.comm_round) + "-e" + str(args.epochs) + "-lr" + str(args.lr),
-        config=args
-    )
+    if args.use_wandb:
+        import wandb
+        wandb.init(
+            project="fedml",
+            name=str(args.prefix) + "-r" + str(args.comm_round) + "-e" + str(args.epochs) + "-lr" + str(args.lr),
+            config=args
+        )
 
     # Set the random seed. The np.random seed determines the dataset partition.
     # The torch_manual_seed determines the initial weight.
@@ -496,7 +428,6 @@ if __name__ == "__main__":
     torch.manual_seed(args.seed)  # CPU
     torch.cuda.manual_seed_all(args.seed)  # All GPUs
     torch.backends.cudnn.deterministic = True
-    # torch.backends.cudnn.benchmark = True
 
     # load data
     dataset = load_data(args, args.dataset)
@@ -508,5 +439,5 @@ if __name__ == "__main__":
     model_trainer = custom_model_trainer(args, model)
     logging.info(model)
 
-    fedavgAPI = FedAPTA(dataset, device, args, model_trainer)
-    fedavgAPI.train()
+    fedapta = FedAPTA(dataset, device, args, model_trainer)
+    fedapta.train()

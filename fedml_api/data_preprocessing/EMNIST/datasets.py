@@ -41,8 +41,7 @@ class EMNIST_truncated(data.Dataset):
 
     def __getitem__(self, index):
         img, target = self.data[index], self.target[index]
-        # img = Image.fromarray(img.T, mode='L')  # EMNIST需要转置
-        
+
         if self.transform is not None:
             img = self.transform(img)
 

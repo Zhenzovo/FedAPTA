@@ -1,0 +1,29 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# IDE & temporary workspaces
+.idea/
+.vscode/
+.tmp/
+.delete/
+
+# Training outputs & artifacts
+/checkpoints/
+/RESULTS/
+/log/
+/models/
+/models_loop/
+/figs/
+/wandb/
+/swanlab/
+/fedml_api/model/
+SM/*_loop_*/
+
+# Legacy debug dumps
+dict_ori.txt
+dict_pr.txt
+w.txt
+w_glb.txt
+w_rec.txt

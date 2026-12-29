@@ -7,10 +7,12 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.utils.prune as torch_prune
-import wandb
+try:
+    import wandb
+except ImportError:
+    wandb = None
 from fedml_api.standalone.fedavg.client import Client
 from sklearn.metrics import RocCurveDisplay, PrecisionRecallDisplay
-from thop import profile
 
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -23,8 +25,8 @@ import random
 from collections import OrderedDict
 
 plt.rcParams['font.family'] = 'sans-serif'
-plt.rcParams['font.sans-serif'] = ['DejaVu Sans']  # 或其他已知的无衬线字体
-plt.rcParams['pdf.fonttype'] = 42  # !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+plt.rcParams['font.sans-serif'] = ['DejaVu Sans']
+plt.rcParams['pdf.fonttype'] = 42
 torch.set_printoptions(precision=6, sci_mode=False)
 
 
@@ -47,25 +49,7 @@ class FedAPTA(object):
 
         self.model_trainer = model_trainer
         self._setup_clients(train_data_local_num_dict, train_data_local_dict, test_data_local_dict, model_trainer)
-
         self.prune_strategy = args.pr_strategy
-        self._ln_prune = self._ln_prune_r18
-        self.prune_prob = {
-            '0': [0, 0, 0, 0],
-            'AD': [0, 0, 0, 0],
-            '0.1': [0.1, 0.1, 0.1, 0.1],
-            '0.2': [0.2, 0.2, 0.2, 0.2],
-            '0.3': [0.3, 0.3, 0.3, 0.3],
-            '0.4': [0.4, 0.4, 0.4, 0.4],
-            '0.5': [0.5, 0.5, 0.5, 0.5],
-            '0.6': [0.6, 0.6, 0.6, 0.6],
-            '0.7': [0.7, 0.7, 0.7, 0.7],
-            '0.8': [0.8, 0.8, 0.8, 0.8],
-            '0.9': [0.9, 0.9, 0.9, 0.9],
-        }
-        # self.ad_prob = ['0', '0.1', '0.3', '0.5', '0.7']
-        self.ad_prob = ['0', '0.2', '0.4', '0.6', '0.8']
-        self.ad_prob_same = ['0', '0.2', '0.4', '0.6', '0.8']
 
     def _setup_clients(self, train_data_local_num_dict, train_data_local_dict, test_data_local_dict, model_trainer):
         logging.info("############setup_clients (START)#############")
@@ -73,12 +57,28 @@ class FedAPTA(object):
             c = Client(client_idx, train_data_local_dict[client_idx], test_data_local_dict[client_idx],
                        train_data_local_num_dict[client_idx], self.args, self.device, model_trainer)
             self.client_list.append(c)
-            self.D.append(c.get_sample_number())
         logging.info("############setup_clients (END)#############")
 
     def recover(self, model_state, init_state):
-        # xx
-        return
+        """Merge pruned weights by restoring masked-out positions (mask == 0) from init_state."""
+        merged_state = {}
+        for key in init_state:
+            orig_key = f"{key}_orig"
+            mask_key = f"{key}_mask"
+
+            if orig_key in model_state and mask_key in model_state:
+                orig_weight = model_state[orig_key].clone().detach().cuda()
+                mask = model_state[mask_key].cuda()
+                init_weight = init_state[key].cuda()
+
+                # Restore pruned positions with initial weights
+                orig_weight[mask == 0] = init_weight[mask == 0]
+
+                merged_state[key] = orig_weight
+            else:
+                merged_state[key] = model_state[key].clone().detach().cuda()
+
+        return merged_state
 
     def get_params(self, model_list, n_par=None):
         if n_par == None:
@@ -105,22 +105,19 @@ class FedAPTA(object):
             dict_param[name].data.copy_(torch.tensor(params[idx:idx + length].reshape(weights.shape)).cuda())
             idx += length
 
-        # mdl.load_state_dict(dict_param, strict=False)
         mdl.load_state_dict(dict_param)
         return mdl
 
     def train(self):
         print("=======================Clients=======================")
-        pruning_rates = [0] * 10
         if self.args.pr_strategy == 'loop':
             pruning_rates = [0, 0.2, 0.4, 0.6, 0.8, 0, 0.2, 0.4, 0.6, 0.8]
-        elif self.args.pr_strategy in ['0.2', '0.4', '0.6', '0.8']:
+        elif self.args.pr_strategy in ['0', '0.2', '0.4', '0.6', '0.8']:
             pruning_rates = [float(self.args.pr_strategy)] * 10
-        if self.args.test:
-            pruning_rates = [0, 0.2, 0.4, 0.6, 0.8, 0, 0.2, 0.4, 0.6, 0.8]
-        print('客户端剪枝率（PRUNING RATE OF CLIENTS）：', pruning_rates)
-        logging.info("=================%s training on %s================="
-                     % (self.args.pr_type, self.args.dataset))
+        else:
+            pruning_rates = [0.0] * self.args.client_num_in_total
+        print('Pruning rates of clients:', pruning_rates)
+        logging.info("=================FedAPTA training on %s=================" % self.args.dataset)
         w_global = copy.deepcopy(self.model_trainer.get_model_params())
         init_model = copy.deepcopy(self.model_trainer.get_model())
         # new
@@ -149,29 +146,24 @@ class FedAPTA(object):
         glb_mdl_param = self.get_params([cur_glb_model], n_par)[0]
 
         # freeze layers.
-        # --------ResNet--------
         if self.args.model in ["pre_r18", "pre_resnet18", "r18", "resnet18"]:
-            # freeze layers
             init_model = self._freeze_layers_r18(self.args.freeze_layer, init_model)
-        # --------ShuffleNet--------
         elif self.args.model in ["pre_ShuffleNet", "pre_shufflenet", "pre_sfnet", "ShuffleNet", "shufflenet", "sfnet"]:
-            # freeze layers
             init_model = self._freeze_layers_sfnet(self.args.freeze_layer, init_model)
 
         best_acc = 0.0
         prefix = '_'.join(['pr' + str(self.args.pr) + 'dc' + str(self.args.dc), self.args.model,
                            self.args.partition_method, self.args.dataset, '_'])
         suffix = self.args.suffix
-        # while os.path.exists('./checkpoints/%s%d.pth.tar' % (prefix, suffix)) or os.path.exists(
-        #         f'.//RESULTS//{prefix}{suffix}.txt'):
-        #     suffix += 1
         filename = prefix + str(suffix)
-        # filename = './checkpoints/%s%d.pth.tar' % (prefix, suffix)
 
         for round_idx in range(self.args.comm_round):
             logging.info("################Communication round : {}".format(round_idx))
-            # w_locals = []
 
+            """
+            for scalability: following the original FedAvg algorithm, we uniformly sample a fraction of clients in each round.
+            Instead of changing the 'Client' instances, our implementation keeps the 'Client' instances and then updates their local dataset 
+            """
             if self.args.update_client or round_idx == 0:
                 client_indexes = self._client_sampling(round_idx, self.args.client_num_in_total,
                                                        self.args.client_num_per_round)
@@ -196,45 +188,20 @@ class FedAPTA(object):
                 local_model.load_state_dict(copy.deepcopy(w_global))
 
                 if self.args.pr:
-                    # if self.prune_strategy == "AD":
-                    #     pr_strategy = self.ad_prob[idx % len(self.ad_prob)]  # get pruning ratio of specific client
-                    #     pr_prob = self.prune_prob[pr_strategy]  # get pruning ratios for layers
-                    #     self.prune_prob['AD'] = self.prune_prob[pr_strategy]  # copy pruning ratios for layers
-                    # else:
-                    #     pr_prob = self.prune_prob[self.prune_strategy]  # get pruning ratios for layers
-                    # pr_model = self._ln_prune(local_model, pr_prob, round_idx, remove=0)
+                    layers_pr_dict = self.new_calculate_layerwise_pruning_rates(local_model, pruning_rates[idx])
+                    self.validate_pruning_amount(local_model, layers_pr_dict, pruning_rates[idx])
+                    final_pr = list(layers_pr_dict.values())
+                    pr_model = self.prune_model_layerwise(local_model, final_pr)
 
-                    if self.args.prm == 'apta':
-                        # todo
-                        layers_pr_dict = self.new_calculate_layerwise_pruning_rates(local_model, pruning_rates[idx])
-                        if self.args.oldpr:
-                            for k in layers_pr_dict.keys():
-                                layers_pr_dict[k] = pruning_rates[idx]
-
-                        self.validate_pruning_amount(local_model, layers_pr_dict, pruning_rates[idx])
-                        final_pr = list(layers_pr_dict.values())
-                        pr_model = self.prune_model_layerwise(local_model, final_pr)
-
-                        for k, v in layers_pr_dict.items():
-                            print(f"Layer:{k} ---- pruning rate: {v}")
-                    elif self.args.prm == 'fedlps':
-                        pr_prob = self.prune_prob[str(pruning_rates[idx])]
-                        pr_model = self._ln_prune(local_model, pr_prob)
-                    elif self.args.prm == 'feddrop' and self.args.model in ["pre_r18", "pre_resnet18"]:
-                        pr_model = self.feddrop_pruning(local_model, pruning_rates[idx])
-                    # elif self.args.prm == 'fedmp':
-                    #     pr_model = self._ln_prune(local_model, pruning_rates[idx])
-                    elif self.args.prm == 'fedrolex' and self.args.model in ["pre_r18", "pre_resnet18"]:
-                        pr_model = self.fedrolex_pruning(local_model, pruning_rates[idx], round_idx)
-                    else:
-                        raise ValueError("Invalid prm")
+                    for k, v in layers_pr_dict.items():
+                        print(f"Layer:{k} ---- pruning rate: {v}")
 
                     print("L1 pruning on client %s finished" % str(client_idx))
                 else:
                     pr_model = local_model
 
                 # Local training.
-                if self.args.dataset in ["cifar10", "cf10", "cifar100", "cf100"]:
+                if self.args.dataset in ["cifar10", "cf10"]:
                     alpha = 0.01
                 else:  # "mnist", "mn", "fashionmnist", "FashionMNIST", "fmn", "fmnist", "svhn", "SVHN", "sn"
                     alpha = 0.1
@@ -252,6 +219,37 @@ class FedAPTA(object):
                 recovered_mdl = copy.deepcopy(init_model)
                 recovered_mdl.load_state_dict(recovered_w)
 
+                if self.args.sm:
+                    # rec
+                    path1 = f'.//models//rec_{self.args.model}_{self.args.partition_method}_{self.args.dataset}'
+                    if self.args.pr_strategy == 'loop':
+                        path1 = f'.//models_loop//rec_{self.args.model}_{self.args.partition_method}_{self.args.dataset}'
+                    if not os.path.exists(path1):
+                        os.makedirs(path1)
+                    filename1 = f'{path1}//{idx}.pth.tar'
+                    state1 = {
+                        'round': round_idx + 1,
+                        'best_acc': best_acc,
+                        'model': recovered_mdl,
+                    }
+                    torch.save(state1, filename1)
+                    logging.info("Checkpoint is saved at %s" % filename1)
+
+                    # pr
+                    pr_model.load_state_dict(w)
+                    path2 = f'.//models//pr_{self.args.model}_{self.args.partition_method}_{self.args.dataset}'
+                    if self.args.pr_strategy == 'loop':
+                        path2 = f'.//models_loop//pr_{self.args.model}_{self.args.partition_method}_{self.args.dataset}'
+                    if not os.path.exists(path2):
+                        os.makedirs(path2)
+                    filename2 = f'{path2}//{idx}.pth.tar'
+                    state2 = {
+                        'round': round_idx + 1,
+                        'best_acc': best_acc,
+                        'model': pr_model,
+                    }
+                    torch.save(state2, filename2)
+                    logging.info("Checkpoint is saved at %s" % filename2)
 
                 # update
                 curr_model_par = self.get_params([recovered_mdl], n_par)[0]
@@ -260,13 +258,13 @@ class FedAPTA(object):
                 beta = 1 / n_minibatch / self.args.lr
 
                 state_g = local_update_last - global_update_last + beta * (-delta_param_curr)
-                delta_g_cur = (state_g - state_gadient_diffs[idx]) * weight_list[idx]  # g_i更新量
+                delta_g_cur = (state_g - state_gadient_diffs[idx]) * weight_list[idx]
                 delta_g_sum += delta_g_cur
                 state_gadient_diffs[idx] = state_g
                 clnt_params_list[idx] = curr_model_par
 
-            # print(f'验证{client_indexes}')
-            # avg_mdl_param_sel = np.mean(clnt_params_list[client_indexes], axis=0)
+            if self.args.sm:
+                raise Exception("Okay")
             avg_mdl_param_sel = np.average(clnt_params_list[client_indexes], axis=0,
                                            weights=weight_list[client_indexes])
 
@@ -281,12 +279,10 @@ class FedAPTA(object):
             # ------------------------------------ Test results ----------------------------------------
             if round_idx == self.args.comm_round - 1:
                 best_acc = self._local_test_on_all_clients(round_idx, w_global, best_acc, init_model, filename)
-                # best_acc = self._local_test_on_all_clients(round_idx, init_model, is_pruned, best_acc)
 
             # per {frequency_of_the_test} round
             elif round_idx % self.args.frequency_of_the_test == 0:
                 best_acc = self._local_test_on_all_clients(round_idx, w_global, best_acc, init_model, filename)
-                # best_acc = self._local_test_on_all_clients(round_idx, init_model, is_pruned, best_acc)
 
     def _client_sampling(self, round_idx, client_num_in_total, client_num_per_round):
         if client_num_in_total == client_num_per_round:
@@ -338,7 +334,7 @@ class FedAPTA(object):
         # corresponding stages: {0, 2, 3, 4, conv5.0} (not break InvertedResidual block)
         frozen_modules = [0, 55, 149, 199, 203]  # index: layer_num; value: frozen modules until this layer_num.
         for idx, m in enumerate(model.named_modules()):
-            if idx <= 1:  # 0 -- squeezenet, 1 -- conv1(this is a nn.Sequential, not a conv layer)
+            if idx <= 1:  # 0 -- shufflenet, 1 -- conv1(this is a nn.Sequential, not a conv layer)
                 continue
             if idx <= frozen_modules[layer_num]:
                 if isinstance(m[1], (nn.Conv2d, nn.BatchNorm2d, nn.Linear)):
@@ -346,16 +342,97 @@ class FedAPTA(object):
         return model
 
     def solve_pi(self, N_list, goal_list, p):
-        pass
-        # return pi_original_order.tolist()
+        N = np.array(N_list)
+        goal = np.array(goal_list)
+
+        # Sort layers by importance in descending order
+        sort_idx = np.argsort(-goal)
+        unsort_idx = np.argsort(sort_idx)
+        N_sorted = N[sort_idx]
+        n_var = len(N_sorted)
+
+        def objective_function(x):
+            return 0.0
+
+        # Equality constraint: N * x = p * sum(N)
+        def equality_constraint(x):
+            return np.dot(N_sorted, x) - p * np.sum(N_sorted)
+
+        # Monotonicity constraint: diff(x) >= 0
+        def monotonicity_constraint(x):
+            return np.diff(x)
+
+        x0 = 0.5 * np.ones(n_var)
+        bounds = Bounds(0, 1)
+        eq_con = NonlinearConstraint(equality_constraint, 0, 0)
+        ineq_con = NonlinearConstraint(monotonicity_constraint, 0, np.inf)
+
+        result = minimize(
+            fun=objective_function,
+            x0=x0,
+            method='trust-constr',
+            bounds=bounds,
+            constraints=[eq_con, ineq_con],
+            options={'disp': False}
+        )
+
+        # Restore original layer order
+        pi_sorted = result.x
+        pi_original_order = pi_sorted[unsort_idx]
+
+        return pi_original_order.tolist()
 
     def new_calculate_layerwise_pruning_rates(self, model, PRi, lambda_param=1e-4):
-        pass
-        # return layers_pr_dict  # 每个元素是对应非冻结卷积层的剪枝率
+        goal_list = []
+        conv_layers = []
+
+        # 1. Collect trainable Conv2d layers and compute average L1 importance
+        for module in model.modules():
+            if isinstance(module, nn.Conv2d) and module.weight.requires_grad:
+                conv_layers.append(module)
+                weight = module.weight.data.abs()
+                goal = weight.sum().item() / weight.numel()
+                goal_list.append(goal)
+
+        # 2. Min-max normalize layer importance
+        goal_arr = np.array(goal_list)
+        goal_min, goal_max = goal_arr.min(), goal_arr.max()
+        if goal_max - goal_min == 0:
+            normalized_goal = np.ones_like(goal_arr)
+        else:
+            normalized_goal = (goal_arr - goal_min) / (goal_max - goal_min) + 1e-3
+
+        layers_params = np.array([m.weight.data.numel() for m in conv_layers])
+        if PRi == 0:
+            final_pr = np.zeros_like(layers_params)
+        else:
+            final_pr = self.solve_pi(layers_params, normalized_goal, PRi)
+        print(f'layers_params: {layers_params}\tfinal_pr: {final_pr}')
+        layers_pr_dict = dict(zip(conv_layers, final_pr))
+        return layers_pr_dict
 
     def prune_model_layerwise(self, model, final_pr):
-        pass
-        # return model
+        pruned_layer_idx = 0
+
+        for module in model.modules():
+            if isinstance(module, nn.Conv2d) and module.weight.requires_grad:
+                pruning_rate = final_pr[pruned_layer_idx]
+
+                if pruning_rate >= 0:
+                    # Structured L1 output-channel pruning (dim=0)
+                    torch_prune.ln_structured(
+                        module,
+                        name="weight",
+                        amount=pruning_rate,
+                        n=1,
+                        dim=0
+                    )
+                else:
+                    raise ValueError(f"Invalid pruning rate: {pruning_rate}")
+
+                pruned_layer_idx += 1
+
+        return model
 
     def _local_test_on_all_clients(self, round_idx, w_global, best_acc, init_model, filename):
 
@@ -366,6 +443,8 @@ class FedAPTA(object):
             'num_correct': [],
             'losses': []
         }
+
+        ratios = []
 
         client = self.client_list[0]
 
@@ -382,18 +461,15 @@ class FedAPTA(object):
                                         self.test_data_local_dict[client_idx],
                                         self.train_data_local_num_dict[client_idx])
 
-
             # train data
             train_local_metrics = client.local_test(False)
             train_metrics['num_samples'].append(copy.deepcopy(train_local_metrics['num_samples']))
             train_metrics['num_correct'].append(copy.deepcopy(train_local_metrics['num_correct']))
             train_metrics['losses'].append(copy.deepcopy(train_local_metrics['losses']))
-            # train_metrics = copy.deepcopy(train_local_metrics)
 
             if client_idx == 0:
                 # test data
                 test_local_metrics = client.local_test(True)
-
                 test_metrics = copy.deepcopy(test_local_metrics)
 
         # test on training dataset
@@ -408,15 +484,7 @@ class FedAPTA(object):
 
             # save the ckpt.
             if self.args.store_ckpt:
-                # prefix = 'prdc_' + self.args.dataset + '_'
-                # suffix = 0
-                # while os.path.exists('./checkpoints/%s%d.pth.tar' % (prefix, suffix)):
-                #     suffix += 1
-                # filename = './checkpoints/%s%d.pth.tar' % (prefix, suffix)
-                # filename = './checkpoints/%s.pth.tar' % self.args.prefix
                 path = './checkpoints/%s.pth.tar' % filename
-                # if round_idx == 0:
-                #     path = './checkpoints/0_%s.pth.tar' % filename
                 model = self.model_trainer.get_model()
                 model.load_state_dict(w_global)
                 state = {
@@ -464,10 +532,6 @@ class FedAPTA(object):
                      'recall': test_metrics['recall'],
                      'average_precision': test_metrics['average_precision'],
                      'confusion_matrix': test_metrics['confusion_matrix'],
-                     # '='*10: '='*10,
-                     # 'average_precision_micro': test_metrics['average_precision_micro'],
-                     # 'average_precision_macro': test_metrics['average_precision_macro'],
-                     # 'average_precision_weighted': test_metrics['average_precision_weighted']
                      }
 
             path = f'.//RESULTS//{filename}'
@@ -479,9 +543,8 @@ class FedAPTA(object):
                     f.write(f'{key}: {value}\n')
                 f.write('\n')
 
-
+            # Plot ROC curves
             fpr, tpr, roc_auc = test_metrics['fpr'], test_metrics['tpr'], test_metrics['roc_auc']
-            # 绘制ROC曲线1
             plt.figure(figsize=(12, 8))
             plt.plot(fpr["micro"], tpr["micro"], label=f'Micro-average ROC curve (AUC = {roc_auc["micro"]:.2f})')
             plt.plot([0, 1], [0, 1], 'k--', label='Random Guess')
@@ -494,7 +557,6 @@ class FedAPTA(object):
             plt.savefig(f'{path}//ROC-Micro-average.png')
             plt.close()
 
-            # 绘制ROC曲线2
             plt.figure(figsize=(12, 8))
             plt.plot(fpr["macro"], tpr["macro"], label=f'Macro-average ROC curve (AUC = {roc_auc["macro"]:.2f})')
             plt.plot([0, 1], [0, 1], 'k--', label='Random Guess')
@@ -507,7 +569,6 @@ class FedAPTA(object):
             plt.savefig(f'{path}//ROC-Macro-average.png')
             plt.close()
 
-            # 绘制ROC曲线3
             plt.figure(figsize=(12, 8))
             plt.plot(fpr["weighted"], tpr["weighted"],
                      label=f'Weighted-average ROC curve (AUC = {roc_auc["weighted"]:.2f})')
@@ -521,7 +582,6 @@ class FedAPTA(object):
             plt.savefig(f'{path}//ROC-Weighted-average.png')
             plt.close()
 
-            # 绘制ROC曲线4
             plt.figure(figsize=(12, 8))
             plt.plot(fpr["micro"], tpr["micro"], label=f'Micro-average ROC curve (AUC = {roc_auc["micro"]:.2f})')
             plt.plot(fpr["macro"], tpr["macro"], label=f'Macro-average ROC curve (AUC = {roc_auc["macro"]:.2f})')
@@ -537,9 +597,9 @@ class FedAPTA(object):
             plt.savefig(f'{path}//ROC.png')
             plt.close()
 
+            # Plot Precision-Recall curves
             precision, recall, average_precision = test_metrics['precision'], test_metrics['recall'], test_metrics[
                 'average_precision']
-            # 绘制PR曲线1
             plt.figure(figsize=(12, 8))
             plt.plot(recall["micro"], precision["micro"],
                      label=f'Micro-average PR curve (AP = {average_precision["micro"]:.2f})')
@@ -552,7 +612,6 @@ class FedAPTA(object):
             plt.savefig(f'{path}//PR-Micro-average.png')
             plt.close()
 
-            # 绘制PR曲线2
             plt.figure(figsize=(12, 8))
             plt.plot(recall["macro"], precision["macro"],
                      label=f'Macro-average PR curve (AP = {average_precision["macro"]:.2f})')
@@ -565,7 +624,6 @@ class FedAPTA(object):
             plt.savefig(f'{path}//PR-Macro-average.png')
             plt.close()
 
-            # 绘制PR曲线3
             plt.figure(figsize=(12, 8))
             plt.plot(recall["weighted"], precision["weighted"],
                      label=f'Weighted-average PR curve (AP = {average_precision["weighted"]:.2f})')
@@ -578,7 +636,6 @@ class FedAPTA(object):
             plt.savefig(f'{path}//PR-Weighted-average.png')
             plt.close()
 
-            # 绘制PR曲线4
             plt.figure(figsize=(12, 8))
             plt.plot(recall["micro"], precision["micro"],
                      label=f'Micro-average PR curve (AP = {average_precision["micro"]:.2f})')
@@ -595,30 +652,24 @@ class FedAPTA(object):
             plt.savefig(f'{path}//PR.png')
             plt.close()
 
-            # 绘制混淆矩阵
-            if self.args.dataset in ['cf100', 'emn']:
+            # Plot confusion matrix
+            if self.args.dataset in ['emn']:
                 plt.figure(figsize=(100, 80))
-                locator = mdates.AutoDateLocator(minticks=8, maxticks=18)  # 自动选择刻度位置!!!!!!!!!!!!!!!!!!!!!!!!!!
-                ax = plt.gca()  # 获取当前坐标轴!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-                ax.xaxis.set_major_locator(locator)  # !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+                locator = mdates.AutoDateLocator(minticks=8, maxticks=18)
+                ax = plt.gca()
+                ax.xaxis.set_major_locator(locator)
             else:
                 plt.figure(figsize=(10, 8))
-            # print('???????????????????????????????????')
-            # print(test['confusion_matrix'].shape)
             sns.heatmap(test_metrics['confusion_matrix'], annot=True, fmt='g', cmap='Blues',
                         xticklabels=np.arange(test_metrics['num_classes']),
                         yticklabels=np.arange(test_metrics['num_classes']))
             plt.title(f'Confusion Matrix on {self.args.dataset}')
             plt.xlabel('Predicted Label')
             plt.ylabel('True Label')
-            # plt.show()
             plt.savefig(f'{path}//confusion_matrix.png')
-            # plt.savefig(f'{fold}//confusion_matrix_on_{self.args.dataset}.pdf', format="pdf",bbox_inches='tight', transparent=True)
-            # with PdfPages(f'{fold}//confusion_matrix_on_{self.args.dataset}.pdf') as pdf:
-            #     pdf.savefig()  # saves the current figure into a pdf page
-            plt.close()  # close the figure to free memory
+            plt.close()
 
-            # 绘制漏检率fnr和误警率fpr
+            # Plot FNR and FPR
             plt.figure(figsize=(12, 6))
             plt.plot(['micro', 'macro', 'weighted'],
                      [test_metrics['fnr_micro'], test_metrics['fnr_macro'], test_metrics['fnr_weighted']],
@@ -633,7 +684,7 @@ class FedAPTA(object):
             plt.savefig(f'{path}//fnr_fpr.png')
             plt.close()
 
-            # 绘制假阴性概率 (FNP) 和假阳性概率 (FTP)
+            # Plot FNP and FTP
             plt.figure(figsize=(12, 6))
             plt.plot(['micro', 'macro', 'weighted'],
                      [test_metrics['fnp_micro'], test_metrics['fnp_macro'], test_metrics['fnp_weighted']],
@@ -646,9 +697,8 @@ class FedAPTA(object):
             plt.ylabel('Probability')
             plt.legend(framealpha=1)
             plt.savefig(f'{path}//fnp_ftp.png')
-            # plt.close()
 
-            plt.close('all')  # !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+            plt.close('all')
 
             print(f'!!!!!!!!!!!!!!!!!!!!THE BEST RESULT UPDATE(END)!!!!!!!!!!!!!!!!!!!!')
 
@@ -658,263 +708,38 @@ class FedAPTA(object):
                   (i, train_metrics['num_correct'][i] / train_metrics['num_samples'][i],
                    train_metrics['losses'][i] / train_metrics['num_samples'][i]))
 
-        wandb.log({"Train/Acc": train_acc, "round": round_idx})
-        wandb.log({"Train/Loss": train_loss, "round": round_idx})
+        if getattr(self.args, "use_wandb", False) and wandb is not None:
+            wandb.log({"Train/Acc": train_acc, "round": round_idx})
+            wandb.log({"Train/Loss": train_loss, "round": round_idx})
         print('Train/Acc: {:.6f}, Train/Loss: {:.6f}'.format(train_acc, train_loss))
 
-        wandb.log({"Test/Acc": test_acc, "round": round_idx})
-        wandb.log({"Test/Loss": test_loss, "Best/Acc": best_acc, "round": round_idx})
+        if getattr(self.args, "use_wandb", False) and wandb is not None:
+            wandb.log({"Test/Acc": test_acc, "round": round_idx})
+            wandb.log({"Test/Loss": test_loss, "Best/Acc": best_acc, "round": round_idx})
         print('Test/Acc: {:.6f}, Test/Loss: {:.6f}, Best/Acc: {:.6f}'.format(test_acc, test_loss, best_acc))
 
         return best_acc
 
     def validate_pruning_amount(self, model, layers_pr_dict, PRi):
-        pass
+        total_params = 0
+        pruned_params = 0
 
-    # FedLPS
-    def _ln_prune_r18(self, glb_model, pr_prob, remove=0):
-        # index: frozen stage; value: conv number until this stage.
-        # Note: values in frozen_conv is 1 bigger than it in sqnet, mbnet, and sfnet.
-        frozen_conv = [0, 5, 10, 15, 20]
+        for module in model.modules():
+            if isinstance(module, nn.Conv2d) and module.weight.requires_grad:
+                num_params = module.weight.data.numel()
+                total_params += num_params
 
-        conv_count = 0
-        down_count = 1  # r18's stage1 has no 'downsample' layer
-        for name, module in glb_model.named_modules():
-            if isinstance(module, nn.Conv2d):
-                if conv_count == 0:  # The first conv layer in resnet.
-                    conv_count += 1
-                    continue
+                pr = layers_pr_dict.get(module, 0.0)
+                pruned_params += pr * num_params
 
-                if 'downsample' in name:
-                    # The first downsample conv layer, only prune 'out_planes'.
-                    if down_count == 0:
-                        # Use the pruning probability in stage1(pr_prob[0]) to prune 'out_planes'(dim=0).
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[down_count], n=1, dim=0)
-                        down_count += 1
-                    else:  # The other downsample conv layer.
-                        if down_count == 1:  # r18's stage1 has no 'downsample' layer
-                            conv_count += 1
-                            down_count += 1
-                            continue
-                        if not self.args.freeze_pruning and self.args.freeze_layer >= down_count + 1:  # Not prune frozen layers.
-                            down_count += 1
-                            conv_count += 1
-                            continue
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[down_count - 1], n=1, dim=1)
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[down_count], n=1, dim=0)
-                        down_count += 1
-                    conv_count += 1
-                    continue
+        expected_pruned_params = PRi * total_params
 
-                else:  # Normal conv layers in blocks.
-                    if not self.args.freeze_pruning and frozen_conv[
-                        self.args.freeze_layer] > conv_count:  # Not prune frozen Stage1.
-                        conv_count += 1
-                        continue
-                    if conv_count == 1:  # Stage1's 1st conv layer.
-                        # Pruning 'out_planes'.
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[0], n=1, dim=0)
-                    elif conv_count <= 5:  # Stage1's other conv layers.
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[0], n=1, dim=1)
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[0], n=1, dim=0)
+        actual_pruned_ratio = pruned_params / total_params
+        expected_pruned_ratio = PRi
 
-                    elif conv_count == 6:  # Stage2's 1st conv layer.
-                        if self.args.freeze_layer != 1:
-                            torch_prune.ln_structured(module, name="weight", amount=pr_prob[0], n=1, dim=1)
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[1], n=1, dim=0)
-                    elif conv_count <= 10:  # Stage2's other conv layers.
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[1], n=1, dim=1)
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[1], n=1, dim=0)
-
-                    elif conv_count == 11:  # Stage3's 1st conv layer.
-                        if self.args.freeze_layer != 2:
-                            torch_prune.ln_structured(module, name="weight", amount=pr_prob[1], n=1, dim=1)
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[2], n=1, dim=0)
-                    elif conv_count <= 15:  # Stage3's other conv layers.
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[2], n=1, dim=1)
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[2], n=1, dim=0)
-
-                    elif conv_count == 16:  # Stage4's 1st conv layer.
-                        if self.args.freeze_layer != 3:
-                            torch_prune.ln_structured(module, name="weight", amount=pr_prob[2], n=1, dim=1)
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[3], n=1, dim=0)
-                    elif conv_count <= 20:  # Stage4's other conv layers.
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[3], n=1, dim=1)
-                        torch_prune.ln_structured(module, name="weight", amount=pr_prob[3], n=1, dim=0)
-
-                    conv_count += 1
-                    continue
-
-            elif isinstance(module, nn.BatchNorm2d):
-                # 'conv_count' in nn.BatchNorm2d is 1 bigger than nn.Conv2d.
-                if conv_count == 1:  # The 1st bn in resnet.
-                    continue
-
-                if not self.args.freeze_pruning and frozen_conv[
-                    self.args.freeze_layer] + 1 >= conv_count:  # Not prune frozen Stage1.
-                    continue
-                if conv_count == 2:  # Stage1's 1st bn layer.
-                    # Pruning 'out_planes'.
-                    torch_prune.l1_unstructured(module, name="weight", amount=pr_prob[0])
-                elif conv_count <= 6:  # Stage1's other bn layers.
-                    torch_prune.l1_unstructured(module, name="weight", amount=pr_prob[0])
-
-                elif conv_count == 7:  # Stage2's 1st conv layer.
-                    torch_prune.l1_unstructured(module, name="weight", amount=pr_prob[1])
-                elif conv_count <= 11:  # Stage2's other conv layers.
-                    torch_prune.l1_unstructured(module, name="weight", amount=pr_prob[1])
-
-                elif conv_count == 12:  # Stage3's 1st conv layer.
-                    torch_prune.l1_unstructured(module, name="weight", amount=pr_prob[2])
-                elif conv_count <= 16:  # Stage3's other conv layers.
-                    torch_prune.l1_unstructured(module, name="weight", amount=pr_prob[2])
-
-                elif conv_count == 17:  # Stage4's 1st conv layer.
-                    torch_prune.l1_unstructured(module, name="weight", amount=pr_prob[2])
-                elif conv_count <= 21:  # Stage4's other conv layers.
-                    torch_prune.l1_unstructured(module, name="weight", amount=pr_prob[2])
-
-            elif isinstance(module, nn.Linear) and self.args.freeze_layer != 4:
-                torch_prune.ln_structured(module, name="weight", amount=pr_prob[-1], n=2, dim=1)
-
-        # stat(glb_model, (3, 28, 28))
-        # print(list(glb_model.named_buffers()))
-        return glb_model
-
-    def _ln_prune_sfnet(self, glb_model, pr_prob, remove=0):
-        # frozen layer_num: {0, 1, 2, 3, 4}
-        # corresponding stages: {0, 2, 3, 4, conv5.0} (not break stage block)
-        frozen_modules = [0, 55, 149, 199, 203]  # index: layer_num; value: frozen modules until this layer_num.
-        prune_count = 0
-
-        for idx, m in enumerate(glb_model.named_modules()):
-            if not self.args.freeze_pruning and frozen_modules[self.args.freeze_layer] >= idx:
-                # Not prune frozen layers.
-                continue
-
-            if isinstance(m[1], nn.Conv2d):
-                if "conv1" in m[0]:
-                    # The first conv layer in sfnet.
-                    continue
-                if m[0] == "stage2.0.branch1.0" or prune_count == 0:  # stage2's 1st conv layer.
-                    # Pruning 'out_planes'.
-                    torch_prune.ln_structured(m[1], name="weight", amount=pr_prob[0], n=1, dim=0)
-                else:  # other conv layers.
-                    torch_prune.ln_structured(m[1], name="weight", amount=pr_prob[0], n=1, dim=1)
-                    torch_prune.ln_structured(m[1], name="weight", amount=pr_prob[0], n=1, dim=0)
-                prune_count += 1
-
-            elif isinstance(m[1], nn.BatchNorm2d):
-                if "conv1" in m[0]:
-                    # The first BN layer in sfnet.
-                    continue
-                torch_prune.l1_unstructured(m[1], name="weight", amount=pr_prob[0])
-
-            elif isinstance(m[1], nn.Linear):
-                if prune_count == 0:  # 1st layer in un-pruned sub-model.
-                    if m[0] == "fc":  # The 1st un-pruned layer is the last fc layer.
-                        break
-                    else:
-                        torch_prune.ln_structured(m[1], name="weight", amount=pr_prob[-1], n=1, dim=0)
-                        prune_count += 1
-                        continue
-                elif m[0] == "fc":  # last fc layer.
-                    torch_prune.ln_structured(m[1], name="weight", amount=pr_prob[-1], n=1, dim=1)
-                    prune_count += 1
-                    break
-                else:  # other fc layers.
-                    torch_prune.ln_structured(m[1], name="weight", amount=pr_prob[-1], n=1, dim=1)
-                    torch_prune.ln_structured(m[1], name="weight", amount=pr_prob[-1], n=1, dim=0)
-                    prune_count += 1
-
-        # stat(glb_model, (3, 28, 28))
-        # print(list(glb_model.named_buffers()))
-        # dummy_input = torch.randn(1, 3, 32, 32)  # .to(device)
-        # flops, params = profile(glb_model, (dummy_input,))
-        # print('flops: ', flops, 'params: ', params)
-        # print('flops: %.2f M, params: %.2f M' % (flops / 1000000.0, params / 1000000.0))
-        return glb_model
-
-    # FedDROP
-    def feddrop_pruning(self, model, ratio, seed=None):
-        pass
-        # return model
-
-
-    def extract_submodel_resnet_structure(self, model: nn.Module, ratio: float, round_n: int = 0):
-        ratio = 1 - ratio
-        model = copy.deepcopy(model)
-        state_dict = model.state_dict()
-        pruned_dict = OrderedDict()
-        indices_dict = {}
-
-        for key, weight in state_dict.items():
-            if ('conv' in key) and ('weight' in key or 'bias' in key):
-                out_channels = weight.size(0)
-                new_out = int(out_channels * ratio)
-                indices_out = torch.roll(torch.arange(out_channels), -round_n % out_channels)[:new_out]
-
-                if 'weight' in key:
-                    # 卷积weight是4维
-                    in_channels = weight.size(1)
-                    indices_in = torch.arange(in_channels)
-                    indices_dict[key] = (indices_out, indices_in)
-                    pruned_dict[key] = weight[indices_out][:, indices_in, :, :]
-                else:
-                    # 卷积bias是一维，按输出通道剪
-                    indices_dict[key] = (indices_out,)
-                    pruned_dict[key] = weight[indices_out]
-
-            else:
-                pruned_dict[key] = weight
-
-        return pruned_dict, indices_dict
-
-    def build_pruned_model_with_masks(self, global_model: nn.Module,
-                                      submodel_sd: dict,
-                                      indices_dict: dict) -> nn.Module:
-        # 深拷贝一个模型结构
-        model = copy.deepcopy(global_model)
-
-        # 获取原模型参数（完整）
-        full_sd = global_model.state_dict()
-
-        # 遍历子模型中所有存在剪枝的层（来自 submodel_sd 和 indices_dict）
-        for name, sub_param in submodel_sd.items():
-            if name not in indices_dict:
-                continue  # 未剪枝的跳过
-
-            # 从原始模型中获取该参数
-            full_param = full_sd[name]
-            mask = torch.zeros_like(full_param)
-
-            if len(full_param.shape) == 1:
-                # 对于 1D 参数（如 bias） 输出通道
-                indices = indices_dict[name][0]
-                mask[indices] = 1
-
-            elif len(full_param.shape) == 4:
-                indices_out, indices_in = indices_dict[name]
-                for i in indices_out:
-                    for j in indices_in:
-                        mask[i, j, :, :] = 1
-            else:
-                raise NotImplementedError(f"Unsupported param shape: {name} {full_param.shape}")
-
-            # 使用 torch.nn.utils.prune 自定义掩码方式
-            module_name, param_name = name.rsplit('.', 1)
-            module = dict(model.named_modules())[module_name]
-
-            torch_prune.custom_from_mask(module, param_name, mask)
-
-        return model
-
-    def fedrolex_pruning(self, model, ratio, round_n=None):
-        # if self.args.model in ["pre_r18", "pre_resnet18"]:
-        sub_model, indices_dict = self.extract_submodel_resnet_structure(model, ratio, round_n=round_n)
-        # elif self.args.model in ["pre_ShuffleNet", "pre_shufflenet", "pre_sfnet"]:
-        #     sub_model, indices_dict = self.extract_submodel_shufflenet_structure(model, ratio, round_n=round_n)
-        # else:
-        #     raise ValueError(f"Unsupported model: {self.args.model}")
-        pruned_model = self.build_pruned_model_with_masks(model, sub_model, indices_dict)
-        return pruned_model
+        print(f"Total trainable Conv2d params: {total_params}")
+        print(f"Pruned params (continuous): {pruned_params:.2f}")
+        print(f"Expected pruned params: {expected_pruned_params:.2f}")
+        print(f"Actual pruning ratio: {actual_pruned_ratio:.4f}")
+        print(f"Expected pruning ratio: {expected_pruned_ratio:.4f}")
+        print(f"Pruning ratio deviation: {(actual_pruned_ratio - expected_pruned_ratio) * 100:.2f}%")

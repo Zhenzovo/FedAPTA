@@ -74,11 +74,7 @@ def load_partition_data_emnist_custom(dataset, data_dir, partition_method, parti
 def partition_data(dataset, datadir, partition, n_nets, alpha):
     logging.info("*********partition data***************")
     X_train, y_train, X_test, y_test = load_EMNIST_data(datadir)
-    
-    # # 处理EMNIST图像转置问题
-    # X_train = X_train.permute(0, 2, 1)  # 调整通道位置
-    # X_test = X_test.permute(0, 2, 1)
-    
+
     n_train = X_train.shape[0]
 
     if partition == "homo":
